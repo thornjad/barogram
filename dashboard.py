@@ -2807,6 +2807,24 @@ def _write_fragment(html: str, out_dir: Path) -> None:
     (out_dir / "barogram-scripts.html").write_text(_strip_trailing(scripts_html), encoding="utf-8")
 
 
+def _stale_models(conn: sqlite3.Connection, last_forecast: int) -> list[str]:
+    """Active models whose last issued_at is >2h behind last_forecast.
+
+    Retired models (db.RETIRED_MODEL_IDS) keep history but emit nothing, so
+    they are skipped.
+    """
+    rows = conn.execute(
+        "select model_id, model, max(issued_at) as last_run "
+        "from forecasts group by model_id, model"
+    ).fetchall()
+    return [
+        r["model"] for r in rows
+        if r["model_id"] not in db.RETIRED_MODEL_IDS
+        and r["last_run"] is not None
+        and last_forecast - r["last_run"] > 7200
+    ]
+
+
 def generate(
     conn_in: sqlite3.Connection,
     conn_out: sqlite3.Connection,
@@ -2924,15 +2942,7 @@ def generate(
     last_tune_str = fmt.ts(int(_lt)) if _lt else "\u2014"
 
     # staleness check: models whose last issued_at is >2h behind last_forecast
-    stale_models: list[str] = []
-    if _lf:
-        lf_ts = int(_lf)
-        model_last_rows = conn_out.execute(
-            "select model, max(issued_at) as last_run from forecasts group by model"
-        ).fetchall()
-        for r in model_last_rows:
-            if r["last_run"] is not None and lf_ts - r["last_run"] > 7200:
-                stale_models.append(r["model"])
+    stale_models = _stale_models(conn_out, int(_lf)) if _lf else []
     staleness_banner = ""
     if stale_models:
         model_list = ", ".join(f"<code>{m}</code>" for m in sorted(stale_models))
