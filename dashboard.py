@@ -2197,7 +2197,7 @@ if (skillSection) {{
 """
 
 
-_RUN_BROWSER_DEFAULT_MODELS = {100, 200, 201, 202}
+_RUN_BROWSER_DEFAULT_MODELS = {100, 300}
 
 
 def _run_browser_data(forecast_rows: list, obs_rows: list) -> dict:
@@ -2287,7 +2287,7 @@ def _run_browser_html(models: list) -> str:
   </div>
   <div class="run-browser-var-toggle">
     <label class="run-browser-checkbox"><input type="checkbox" id="run-browser-temp-cb" checked>Temperature</label>
-    <label class="run-browser-checkbox"><input type="checkbox" id="run-browser-dew-cb" checked>Dew Point</label>
+    <label class="run-browser-checkbox"><input type="checkbox" id="run-browser-dew-cb">Dew Point</label>
   </div>
   <div class="run-browser-model-actions">
     <button id="run-browser-select-all" class="run-browser-select-btn" type="button">Select all</button>
