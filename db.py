@@ -444,7 +444,7 @@ def model_signed_error_history(conn: sqlite3.Connection, model_id: int, member_i
 
 def confidence_calibration_rows(conn: sqlite3.Connection, since: int | None = None) -> list:
     """Every scored row that has a real confidence value: (model_id, member_id,
-    variable, lead_hours, confidence, mae). Feeds cmd_calibration's decile
+    variable, lead_hours, confidence, mae). Feeds _calibration_report's decile
     bucketing -- checks whether a higher claimed confidence actually tracks
     lower real forecast error, the calibration measurement models/_confidence.py
     itself has no way to validate on its own.

@@ -20,7 +20,6 @@ prune:
 	uv run barogram prune
 
 tune: tune-weights
-	uv run barogram calibration
 
 tune-weights: score
 	uv run barogram tune

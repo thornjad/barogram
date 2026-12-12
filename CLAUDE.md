@@ -16,8 +16,7 @@ Always use `uv run barogram <command>`. Never invoke Python directly.
 | `dashboard`  | Regenerate dashboard.html                            |
 | `conditions` | Print latest Tempest and NWS observations            |
 | `query`      | Run a SQL query against barogram.db or wxlog         |
-| `insights`   | Emit forecast + accuracy summary as JSON (or `--format table`) |
-| `calibration` | Read-only report: per 10-point band of stated confidence, row count, hit rate inside 2 °F / 2 °F / 1.5 hPa, and mean error |
+| `insights`   | Emit forecast + accuracy summary as JSON (or `--format table`). `--calibration` adds a confidence-calibration section (slow, about a minute: scans every scored row): per 10-point band of stated confidence, row count, hit rate inside 2 °F / 2 °F / 1.5 hPa, mean error |
 | `tune-similarity` | Backtest candidate analog-matching feature-weight vectors against held-out skill |
 | `doctor` | Check for orphaned members and report next free migration/member_id |
 
@@ -34,8 +33,8 @@ Monday 09:00 local, so the 09:00 run does the weekly work and a later run catche
 was missed. The guard anchors to that calendar slot, not to the last run's time, so a late
 catch-up never shifts later weeks off Monday 09:00. A `tune` or `prune` failure does not block
 the forecast. `make tune` runs `score`, then the
-skill-weight tuning step (`make tune-weights`, i.e. `barogram tune`), then `barogram
-calibration` — the manual equivalent, which also prints calibration. `make full` runs
+skill-weight tuning step (`make tune-weights`, i.e. `barogram tune`) — the manual
+equivalent. `make full` runs
 `tune` then the full `run` cycle — use it when weights are stale and a forecast is due.
 `make tune-similarity` is separate and not part of `tune`'s weekly cycle — it backtests
 analog-matching weight vectors (see `similarity_tune.py`) and is run manually while that

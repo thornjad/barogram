@@ -5,6 +5,7 @@
 import argparse
 import datetime
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -514,6 +515,24 @@ def _print_insights_table(result: dict) -> None:
                        f"  {_f('bias_6h'):>8}  {_f('bias_12h'):>8}  {_f('bias_18h'):>8}  {_f('bias_24h'):>8}")
                 print(row)
 
+    cal = result.get("calibration")
+    if cal:
+        cov = cal["match_coverage"]
+        if cov is None:
+            print("\nanalog matches now: unavailable (input db missing or empty)")
+        else:
+            print(f"\nanalog matches now: {cov['shared']} shared, {cov['covered']} covered by scored "
+                  "forecasts (0 covered = every model's confidence is 0)")
+        print("\nconfidence calibration  (all scored rows with stored confidence; "
+              "hit = inside 2 F / 2 F / 1.5 hPa)")
+        if not cal["bands"]:
+            print("  no scored rows with a confidence value yet")
+        else:
+            print(f"  {'stated':>8}  {'rows':>9}  {'mean stated':>12}  {'hit rate':>9}  {'mean mae':>9}")
+            for b in cal["bands"]:
+                print(f"  {b['band']:>8}  {b['rows']:9d}  {b['mean_stated']:12.3f}  "
+                      f"{b['hit_rate']:9.3f}  {b['mean_mae']:9.3f}")
+
 
 def _compute_slp_offset(conf) -> float:
     """Return the station→SLP pressure offset (hPa) from the latest Tempest obs.
@@ -620,6 +639,8 @@ def cmd_insights(args, conf):
     if ensemble_forecast:
         result["ensemble_forecast"] = ensemble_forecast
     result["model_accuracy"] = accuracy
+    if args.calibration:
+        result["calibration"] = _calibration_report(conf, conn_out)
 
     if args.format == "json":
         print(json_mod.dumps(result, indent=2))
@@ -838,31 +859,69 @@ def cmd_tune(args, conf):
 _REPORT_HIT_TOLERANCE = {"temperature": 1.11, "dewpoint": 1.11, "pressure": 1.5}   # 2 F, 2 F, 1.5 hPa
 
 
-def cmd_calibration(args, conf):
+def _match_coverage(conf, conn_out):
+    """(shared, covered) match counts for the latest Tempest obs, or None when the input db
+    is unavailable. shared = matches find_default_matches returns now; covered = those with a
+    scored forecast run within _MATCH_HOUR_TOLERANCE_SEC, i.e. the ones confidence can use.
+    Covered near 0 means confidence is collapsing for lack of analogs, not from a bug."""
+    try:
+        conn_in = db.open_input_db(conf.input_db)
+    except (FileNotFoundError, sqlite3.Error):
+        return None
+    try:
+        obs = db.latest_tempest_obs(conn_in)
+        if obs is None:
+            return None
+        matches = _confidence.find_default_matches(conn_in, obs["timestamp"])
+    except sqlite3.Error:
+        return None
+    finally:
+        conn_in.close()
+    issued = [r[0] for r in conn_out.execute(
+        "select distinct issued_at from forecasts where scored_at is not null")]
+    tol = _confidence._MATCH_HOUR_TOLERANCE_SEC
+    covered = sum(1 for ts, _ in matches if any(abs(i - ts) <= tol for i in issued))
+    return len(matches), covered
+
+
+def _print_match_coverage(conf, conn_out):
+    cov = _match_coverage(conf, conn_out)
+    if cov is None:
+        print("analog matches now: unavailable (input db missing or empty)")
+    else:
+        print(f"analog matches now: {cov[0]} shared, {cov[1]} covered by scored forecasts "
+              "(0 covered = every model's confidence is 0)")
+    print()
+
+
+def _calibration_report(conf, conn_out) -> dict:
     """Read-only honesty report: per 10-point band of stated confidence, how often forecasts
     landed inside a fixed band (2 F, 2 F, 1.5 hPa) and how big their errors were. Nothing here
     feeds back into confidence. Only rows whose confidence is still stored (prune clears it after
-    30 days) appear. The band counts double as the spread histogram of confidence across runs."""
-    conn_out = db.open_output_db(conf.output_db)
-    rows = db.confidence_calibration_rows(conn_out)
-    if not rows:
-        print("no scored rows with a confidence value yet")
-        return
-
+    30 days) appear. The band counts double as the spread histogram of confidence across runs.
+    match_coverage is {"shared", "covered"} or None when the input db is unavailable."""
+    cov = _match_coverage(conf, conn_out)
     bands = defaultdict(list)   # band -> [(stated confidence, hit, mae)]
-    for r in rows:
+    for r in db.confidence_calibration_rows(conn_out):
         band = min(int(r["confidence"] * 10), 9)
         bands[band].append((r["confidence"], r["mae"] <= _REPORT_HIT_TOLERANCE[r["variable"]], r["mae"]))
 
-    print("stated confidence vs how often the forecast landed inside 2 F / 2 F / 1.5 hPa")
-    print(f"{'stated':>10}  {'rows':>9}  {'mean stated':>12}  {'hit rate':>9}  {'mean mae':>9}")
+    rows = []
     for band in range(10):
         obs = bands.get(band)
         if not obs:
             continue
-        label = f"{band * 10}-{band * 10 + 10}%"
-        print(f"{label:>10}  {len(obs):9d}  {sum(c for c, _, _ in obs) / len(obs):12.3f}  "
-              f"{sum(1 for _, h, _ in obs if h) / len(obs):9.3f}  {sum(m for _, _, m in obs) / len(obs):9.3f}")
+        rows.append({
+            "band": f"{band * 10}-{band * 10 + 10}%",
+            "rows": len(obs),
+            "mean_stated": round(sum(c for c, _, _ in obs) / len(obs), 3),
+            "hit_rate": round(sum(1 for _, h, _ in obs if h) / len(obs), 3),
+            "mean_mae": round(sum(m for _, _, m in obs) / len(obs), 3),
+        })
+    return {
+        "match_coverage": {"shared": cov[0], "covered": cov[1]} if cov else None,
+        "bands": rows,
+    }
 
 
 def cmd_doctor(args, conf):
@@ -878,6 +937,7 @@ def cmd_doctor(args, conf):
     conn_out = db.open_output_db(conf.output_db)
     db.run_migrations(conn_out, migrations_dir)
 
+    _print_match_coverage(conf, conn_out)
     print("consistency check -- forecasts members missing from members table")
     orphans = db.find_orphan_members(conn_out)
     if not orphans:
@@ -978,6 +1038,10 @@ def main():
         "insights", help="emit forecast and accuracy summary as JSON"
     )
     p.add_argument(
+        "--calibration", action="store_true",
+        help="also report confidence calibration (slow: scans every scored row, about a minute)",
+    )
+    p.add_argument(
         "--format", choices=["json", "table"], default="json",
         help="output format (default: json)",
     )
@@ -1021,9 +1085,6 @@ def main():
         help="print weights without writing to database",
     )
     subparsers.add_parser(
-        "calibration", help="check whether confidence deciles actually track lower error"
-    )
-    subparsers.add_parser(
         "tune-similarity",
         help="backtest candidate analog-matching weight vectors against held-out skill",
     )
@@ -1056,8 +1117,6 @@ def main():
         cmd_insights(args, conf)
     elif args.command == "tune":
         cmd_tune(args, conf)
-    elif args.command == "calibration":
-        cmd_calibration(args, conf)
     elif args.command == "tune-similarity":
         cmd_tune_similarity(args, conf)
     elif args.command == "doctor":

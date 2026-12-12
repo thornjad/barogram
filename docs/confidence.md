@@ -86,7 +86,7 @@ Every weighted model shares one combination shape. `combine_pattern` in `models/
 
 ## Reading the report
 
-`uv run barogram calibration` is read-only. For each 10-point band of stated confidence it prints the row count, the mean stated confidence, how often the forecasts landed inside a fixed band (2 °F for temperature and dewpoint, 1.5 hPa for pressure) and the mean error. Nothing in it feeds back into the number. Only rows whose confidence is still stored appear (`prune` clears it after 30 days). The band counts double as the spread histogram of confidence across runs.
+`uv run barogram insights --calibration` adds a read-only calibration section (slow, about a minute, since it scans every scored row). For each 10-point band of stated confidence it reports the row count, the mean stated confidence, how often the forecasts landed inside a fixed band (2 °F for temperature and dewpoint, 1.5 hPa for pressure) and the mean error. Nothing in it feeds back into the number. Only rows whose confidence is still stored appear (`prune` clears it after 30 days). The band counts double as the spread histogram of confidence across runs.
 
 ## Limits
 

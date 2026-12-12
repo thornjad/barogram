@@ -17,8 +17,8 @@ _ENS_MODEL_ID = 100
 _NWS_MODEL_ID = 200
 
 
-def _args(fmt="json"):
-    ns = argparse.Namespace(format=fmt)
+def _args(fmt="json", calibration=False):
+    ns = argparse.Namespace(format=fmt, calibration=calibration)
     return ns
 
 
@@ -28,7 +28,7 @@ class _FakeConf:
         self.input_db = "/nonexistent/input.db"
 
 
-def _run_insights(conn, tmp_path, fmt="json"):
+def _run_insights(conn, tmp_path, fmt="json", calibration=False):
     """Write the in-memory DB to a temp file, run cmd_insights, capture stdout."""
     db_path = tmp_path / "barogram.db"
     import sqlite3
@@ -37,7 +37,7 @@ def _run_insights(conn, tmp_path, fmt="json"):
     disk.close()
 
     conf = _FakeConf(db_path)
-    args = _args(fmt)
+    args = _args(fmt, calibration)
     captured = StringIO()
     old_stdout = sys.stdout
     sys.stdout = captured
@@ -226,3 +226,11 @@ def test_table_format_no_crash_empty(tmp_path):
         sys.stdout = old_stdout
     # empty DB prints {} regardless of format (early return before format check)
     assert captured.getvalue().strip() == "{}"
+
+
+def test_calibration_section_only_with_flag(tmp_path):
+    conn = make_output_db()
+    _seed_ens_row(conn, "temperature", 20.0)
+    assert "calibration" not in json.loads(_run_insights(conn, tmp_path))
+    out = json.loads(_run_insights(conn, tmp_path, calibration=True))
+    assert out["calibration"] == {"match_coverage": None, "bands": []}
