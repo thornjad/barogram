@@ -629,12 +629,21 @@ def accuracy_since(conn: sqlite3.Connection, since: int) -> list:
 
 
 def accuracy_run_count(conn: sqlite3.Connection, since: int) -> int:
-    """Count of distinct scored forecast runs issued since `since` epoch."""
+    """Count of distinct scored forecast runs issued since `since` epoch.
+
+    Walks issued_at via index seeks (one per run) instead of scanning every forecast row.
+    """
     row = conn.execute(
         """
-        select count(distinct issued_at) as n
-        from forecasts
-        where scored_at is not null and issued_at >= ?
+        with recursive runs(ts) as (
+            select min(issued_at) from forecasts where issued_at >= ?
+            union all
+            select (select min(issued_at) from forecasts where issued_at > runs.ts)
+            from runs where ts is not null
+        )
+        select count(*) as n from runs
+        where ts is not null
+          and exists (select 1 from forecasts where issued_at = runs.ts and scored_at is not null)
         """,
         (since,),
     ).fetchone()
@@ -920,23 +929,28 @@ def error_distribution(conn: sqlite3.Connection) -> list:
 
 
 def latest_forecast_per_model(conn: sqlite3.Connection) -> list:
-    """All rows from each model/member's most recent run, ordered by type then name."""
+    """All rows from each model/member's most recent run, ordered by type then name.
+
+    Drives from the members registry and uses cross join to pin that order, so each
+    pair is one index seek instead of a scan of every forecast row.
+    """
     return conn.execute(
         """
         select f.model_id, f.model, f.member_id, mem.name as member_name,
                m.type, f.issued_at, f.variable, f.lead_hours, f.value, f.spread, f.valid_at,
                f.confidence
-        from forecasts f
-        join models m on m.id = f.model_id
-        left join members mem on mem.model_id = f.model_id and mem.member_id = f.member_id
-        where f.issued_at = (
-            select max(f2.issued_at)
-            from forecasts f2
-            where f2.model_id = f.model_id and f2.member_id = f.member_id
-        )
+        from members mem
+        cross join models m on m.id = mem.model_id
+        cross join forecasts f on f.model_id = mem.model_id and f.member_id = mem.member_id
+         and f.issued_at = (select max(f2.issued_at) from forecasts f2
+                            where f2.model_id = mem.model_id and f2.member_id = mem.member_id)
         order by m.type, f.model, f.member_id, f.variable, f.lead_hours
         """
     ).fetchall()
+
+
+# models that keep history but emit no new rows (see sync_ensemble_members)
+RETIRED_MODEL_IDS = frozenset({101})
 
 
 def sync_ensemble_members(conn: sqlite3.Connection) -> None:
