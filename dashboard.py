@@ -3,7 +3,7 @@ import re
 import sqlite3
 import time
 import urllib.request
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import db
@@ -174,6 +174,17 @@ h3 { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
     border-radius: 4px;
     padding: 14px 16px;
 }
+.day-card { display: flex; flex-direction: column; }
+.day-hilo { display: flex; gap: 36px; margin: 10px 0 14px; }
+.day-lbl { display: block; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: #888; }
+.day-hi, .day-lo { font-size: 44px; font-weight: 300; line-height: 1.1; color: #1a1a1a; }
+.day-lo { color: #5b7fa6; }
+.day-range { margin-bottom: 18px; }
+.day-range-bar { display: block; position: relative; height: 6px; border-radius: 3px; background: linear-gradient(to right, #6fa8dc, #f0b44c, #e8743b); }
+.day-marker { position: absolute; top: -3px; width: 12px; height: 12px; margin-left: -6px; border-radius: 50%; background: #fff; border: 2px solid #333; box-sizing: border-box; }
+.day-dew { display: flex; justify-content: space-between; align-items: baseline; border-top: 1px solid #eee; padding-top: 10px; font-size: 15px; }
+.day-dew .day-lbl { display: inline; }
+.day-foot { margin-top: auto; padding-top: 12px; font-size: 11px; color: #999; }
 .station-id { font-weight: 400; color: #666; }
 .obs-time { font-size: 12px; color: #666; margin-bottom: 8px; }
 .obs-fallback { font-size: 0.8em; color: #999; margin-left: 3px; }
@@ -1090,6 +1101,64 @@ def _conditions_card(label: str, obs, elevation_m: float = 0.0, fallback_ts: dic
         f'<table class="obs-table"><tbody>{rows_html}</tbody></table>'
         f'</div>'
     )
+
+
+def _day_summary_card(mean_rows: list, today_obs: list, day_start: int,
+                      current_temp_c: float | None = None) -> str:
+    """Today's high/low at a glance, like a weather app's day panel.
+
+    Highs and lows combine Tempest readings so far today with the barogram
+    ensemble's forecast for the rest of the local day. Pressure is not
+    output by the ensemble, so it is left out.
+    """
+    day_end = int((datetime.fromtimestamp(day_start, tz=fmt.CENTRAL)
+                   + timedelta(days=1)).timestamp())
+    cols = {"temperature": "air_temp", "dewpoint": "dew_point"}
+    vals: dict[str, list[float]] = {v: [] for v in cols}
+    for o in today_obs:
+        o = dict(o)
+        for v, c in cols.items():
+            if o.get(c) is not None:
+                vals[v].append(o[c])
+    issued_at = None
+    for r in mean_rows:
+        if (r["model"] == "barogram_ensemble" and r["member_id"] == 0
+                and r["variable"] in cols and r["value"] is not None
+                and day_start <= r["valid_at"] < day_end):
+            vals[r["variable"]].append(r["value"])
+            issued_at = r["issued_at"]
+    temps, dews = vals["temperature"], vals["dewpoint"]
+    if not temps and not dews:
+        return ""
+
+    def deg(c: float) -> str:
+        return f"{_to_f(c):.0f}\u00b0"
+
+    body = ""
+    if temps:
+        hi, lo = max(temps), min(temps)
+        span = hi - lo
+        marker = ""
+        if current_temp_c is not None and span > 0:
+            pos = min(max((current_temp_c - lo) / span, 0.0), 1.0) * 100
+            marker = f'<span class="day-marker" style="left:{pos:.0f}%"></span>'
+        body += (
+            '<div class="day-hilo">'
+            f'<div><span class="day-lbl">High</span><span class="day-hi">{deg(hi)}</span></div>'
+            f'<div><span class="day-lbl">Low</span><span class="day-lo">{deg(lo)}</span></div>'
+            '</div>'
+            f'<div class="day-range"><span class="day-range-bar">{marker}</span></div>'
+        )
+    if dews:
+        body += (
+            '<div class="day-dew"><span class="day-lbl">Dew point</span>'
+            f'<span>{deg(min(dews))} \u2013 {deg(max(dews))}</span></div>'
+        )
+    foot = ""
+    if issued_at is not None:
+        t = datetime.fromtimestamp(issued_at, tz=fmt.CENTRAL).strftime("%-I:%M %p").lower()
+        foot = f'<p class="day-foot">Forecast updated {t}</p>'
+    return f'<div class="card day-card"><h3>Today</h3>{body}{foot}</div>'
 
 
 def _tempest_obs_row(row, elevation_m: float = 0.0) -> str:
@@ -2972,7 +3041,12 @@ def generate(
     zambretti = pressure_tendency.zambretti_text(conn_in, elevation_m, now)
     zambretti_panel = _zambretti_panel_html(zambretti)
     tempest_card = _conditions_card("Tempest", tempest, elevation_m)
-    nws_card = _conditions_card("NWS", nws_filled, fallback_ts=nws_fallback_ts)
+    day_start = int(datetime.now(fmt.CENTRAL).replace(
+        hour=0, minute=0, second=0, microsecond=0).timestamp())
+    day_summary_card = _day_summary_card(
+        mean_rows, db.tempest_obs_since(conn_in, day_start), day_start,
+        tempest["air_temp"] if tempest else None,
+    )
     ensemble_section = _ensemble_forecast_section(mean_rows, tempest, elevation_m, nws_forecast)
     obs_section = _obs_history_section(tempest_history, nws_history, elevation_m)
     tempest_rows = [_tempest_obs_row(r, elevation_m) for r in tempest_history]
@@ -3048,16 +3122,11 @@ def generate(
 <div id="stale-age-banner" class="stale-banner stale-age-banner" style="display:none">
   <strong>Heads up:</strong> the latest forecast is more than 6 hours old and may not reflect current conditions.
 </div>
-<section class="section" id="about">
-  <p>Barogram is a pet forecast ensemble, a small collection of models I run for fun and to learn more about how forecasting actually works. Every three hours, they look at the latest readings from a backyard Tempest weather station in the Twin Cities, MN and a nearby NWS airport station, then each independently predict local temperature, dew point, pressure, and precipitation probability for the next 6 to 24 hours.</p>
-  <p style="margin-top:10px">After each run, the previous predictions get scored against what actually happened. Models that beat a naive baseline earn more weight in the ensemble&#x2019;s combined output; models that don&#x2019;t are demoted toward a floor. The base models use simple approaches and none of them are impressive on their own. The ensemble is what makes them useful.</p>
-  <p style="margin-top:10px">These forecasts are specific to that one station. This is a personal project running on data from my own equipment; it says nothing about conditions where you are.</p>
-</section>
 <section class="section" id="conditions">
   <h2>Latest conditions in the Twin Cities</h2>
   <div class="conditions-grid">
     {tempest_card}
-    {nws_card}
+    {day_summary_card}
   </div>
   {zambretti_panel}
 </section>
