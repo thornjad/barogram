@@ -37,6 +37,7 @@ import models.external_corrected as external_corrected
 import models.inverse_pressure_transfer as inverse_pressure_transfer
 import models.meta_forecast as meta_forecast
 import models.moisture_trajectory as moisture_trajectory
+import models.signatures as signatures
 import models.nws as nws_model
 import models.persistence as persistence
 import models.pressure_consensus_transfer as pressure_consensus_transfer
@@ -106,6 +107,7 @@ _MODELS = [
     pressure_trajectory,
     moisture_trajectory,
     trend_climo_blend,
+    signatures,
     pressure_consensus_transfer,  # reads pressure predictions written above, this run
     inverse_pressure_transfer,    # reads temp/dewpoint predictions written above, this run
     nws_model,
