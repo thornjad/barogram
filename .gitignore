@@ -21,3 +21,4 @@ screenshots/
 docs/plans/
 .stignore
 *.sh
+serve/

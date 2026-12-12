@@ -341,6 +341,20 @@ def cmd_dashboard(args, conf):
     except ValueError as e:
         sys.exit(f"error: {e}")
     print(f"wrote {output}")
+    _publish_dashboard(output)
+
+
+def _publish_dashboard(output):
+    """Copy the dashboard into serve/, the only directory the LAN server exposes.
+
+    Serving the repo root would leak barogram.toml and barogram.local.toml (API
+    tokens). The copy goes through a temp name so a request never sees a partial file.
+    """
+    serve_dir = output.parent / "serve"
+    serve_dir.mkdir(exist_ok=True)
+    tmp = serve_dir / ".index.html.tmp"
+    shutil.copyfile(output, tmp)
+    tmp.replace(serve_dir / "index.html")
 
 
 def cmd_score(args, conf):
