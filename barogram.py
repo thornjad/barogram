@@ -20,6 +20,7 @@ import sc_blend
 import db
 import fmt
 import history_fill
+import metrics
 import sync as _sync
 import models.analog as analog
 import models.dewpoint_tendency as dewpoint_tendency
@@ -130,7 +131,8 @@ def _sync_check():
     conf = _sync.load_env(_LOCAL_ENV)
     if conf is None:
         return
-    result = _sync.wait_for_idle(conf)
+    with metrics.span("sync_wait"):
+        result = _sync.wait_for_idle(conf)
     if result is False:
         sys.exit("error: syncthing is actively syncing — aborting to avoid write conflict")
 
@@ -234,37 +236,41 @@ def cmd_forecast(args, conf):
         _alert_stale_obs(obs_age)
         sys.exit(1)
 
-    shared_all_obs = (
-        db.tempest_obs_in_range(conn_in, 0, issued_at)
-        if any(getattr(m, "NEEDS_ALL_OBS", False) for m in _MODELS)
-        else None
-    )
-    shared_location = (
-        db.tempest_station_location(conn_in)
-        if any(getattr(m, "NEEDS_LOCATION", False) for m in _MODELS)
-        else None
-    )
-    shared_default_matches = (
-        _confidence.find_default_matches(conn_in, obs["timestamp"])
-        if any(getattr(m, "NEEDS_MATCH_HISTORY", False) for m in _MODELS)
-        else None
-    )
-    if any(getattr(m, "NEEDS_MATCH_HISTORY", False) for m in _MODELS):
-        _confidence.set_spread(
-            _confidence.matched_day_spreads(conn_in, shared_default_matches or [])
+    needs_history = any(getattr(m, "NEEDS_MATCH_HISTORY", False) for m in _MODELS)
+    with metrics.span("shared_prep"):
+        shared_all_obs = (
+            db.tempest_obs_in_range(conn_in, 0, issued_at)
+            if any(getattr(m, "NEEDS_ALL_OBS", False) for m in _MODELS)
+            else None
         )
+        shared_location = (
+            db.tempest_station_location(conn_in)
+            if any(getattr(m, "NEEDS_LOCATION", False) for m in _MODELS)
+            else None
+        )
+        shared_default_matches = (
+            _confidence.find_default_matches(conn_in, obs["timestamp"])
+            if needs_history
+            else None
+        )
+        if needs_history:
+            _confidence.set_spread(
+                _confidence.matched_day_spreads(conn_in, shared_default_matches or [])
+            )
 
-    history_since = issued_at - _confidence._CONFIDENCE_WINDOW_DAYS * 86400
-    fill_obs = (
-        history_fill.ObsIndex.load(conn_in, history_since - 3600)
-        if any(getattr(m, "NEEDS_MATCH_HISTORY", False) for m in _MODELS)
-        else None
-    )
+        history_since = issued_at - _confidence._CONFIDENCE_WINDOW_DAYS * 86400
+        fill_obs = (
+            history_fill.ObsIndex.load(conn_in, history_since - 3600)
+            if needs_history
+            else None
+        )
 
     sc_blend_models = db.sc_blend_models(conn_out)
     total_rows = 0
     failed = []
     for model in _MODELS:
+        model_t0 = time.perf_counter()
+        hist_secs = None
         try:
             kwargs = {}
             if getattr(model, "NEEDS_CONF", False):
@@ -280,12 +286,14 @@ def cmd_forecast(args, conf):
             if getattr(model, "NEEDS_LOCATION", False):
                 kwargs["location"] = shared_location
             if getattr(model, "NEEDS_MATCH_HISTORY", False):
+                hist_t0 = time.perf_counter()
                 member_ids = db.member_ids_for_model(conn_out, model.MODEL_ID)
                 kwargs["member_history"] = {
                     mid: history_fill.filled_history(conn_out, model.MODEL_ID, mid, history_since, fill_obs)
                     for mid in member_ids
                 }
                 kwargs["default_matches"] = shared_default_matches
+                hist_secs = time.perf_counter() - hist_t0
             rows = model.run(obs, issued_at, **kwargs)
             if model.MODEL_ID in sc_blend_models:
                 # a blend bug must not drop the model's own forecast: fall back to its
@@ -304,11 +312,16 @@ def cmd_forecast(args, conf):
             db.insert_forecasts(conn_out, rows)
             total_rows += len(rows)
             print(f"  {model.MODEL_NAME}: {len(rows)} rows")
+            metrics.model(model.MODEL_NAME, time.perf_counter() - model_t0, len(rows),
+                          hist_secs=hist_secs)
         except Exception as e:
             print(f"  {model.MODEL_NAME}: ERROR — {e}", file=sys.stderr)
             traceback.print_exc(file=sys.stderr)
             failed.append(model.MODEL_NAME)
+            metrics.model(model.MODEL_NAME, time.perf_counter() - model_t0, 0,
+                          status="error", hist_secs=hist_secs)
 
+    metrics.count(forecast_rows=total_rows, failed_models=len(failed))
     if total_rows == 0:
         print("forecast failed: no rows written", file=sys.stderr)
         sys.exit(1)
@@ -336,12 +349,16 @@ def cmd_dashboard(args, conf):
     conn_out = db.open_output_db(conf.output_db)
     db.run_migrations(conn_out, migrations_dir)
 
+    metrics.instrument_module(db)
     try:
-        dash.generate(conn_in, conn_out, output, machine_id=args.machine_id)
+        with metrics.span("dashboard_generate"):
+            dash.generate(conn_in, conn_out, output, machine_id=args.machine_id)
     except ValueError as e:
         sys.exit(f"error: {e}")
     print(f"wrote {output}")
-    _publish_dashboard(output)
+    metrics.count(dashboard_bytes=output.stat().st_size)
+    with metrics.span("publish"):
+        _publish_dashboard(output)
 
 
 def _publish_dashboard(output):
@@ -375,6 +392,7 @@ def cmd_score(args, conf):
 
     result = scorer.run(conn_in, conn_out)
     print(f"scored {result['scored']}, skipped {result['skipped']}")
+    metrics.count(scored=result["scored"], skipped=result["skipped"])
 
 
 _WEEKLY_ANCHOR_WEEKDAY = 0  # monday
@@ -427,8 +445,10 @@ def cmd_prune(args, conf):
 
     n = db.prune_old_forecast_details(conn_out, cutoff)
     print(f"pruned {n} rows older than {args.days} days")
+    metrics.count(pruned=n)
 
-    db.incremental_vacuum(conn_out)
+    with metrics.span("incremental_vacuum"):
+        db.incremental_vacuum(conn_out)
     print("ran incremental vacuum")
 
     db.set_metadata(conn_out, "last_prune", str(int(time.time())))
@@ -1115,6 +1135,18 @@ def main():
 
     conf = cfg.load(args.config)
 
+    if args.command in _METRIC_COMMANDS:
+        metrics.install_log_timestamps()
+        with metrics.session(args.command, db_paths=(conf.output_db,)):
+            _dispatch(args, conf)
+    else:
+        _dispatch(args, conf)
+
+
+_METRIC_COMMANDS = {"score", "tune", "forecast", "dashboard", "prune"}
+
+
+def _dispatch(args, conf):
     if args.command == "conditions":
         cmd_conditions(args, conf)
     elif args.command == "forecast":
