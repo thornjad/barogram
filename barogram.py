@@ -21,6 +21,7 @@ import db
 import fmt
 import history_fill
 import metrics
+import runs_report
 import sync as _sync
 import models.analog as analog
 import models.dewpoint_tendency as dewpoint_tendency
@@ -1126,6 +1127,15 @@ def main():
         "doctor",
         help="check for orphaned members and report next free migration/member_id",
     )
+    p = subparsers.add_parser(
+        "runs", help="report scheduled-run timings, skipped triggers and slow steps"
+    )
+    p.add_argument("--days", type=int, default=7, metavar="N",
+                   help="how many days back to report (default: 7)")
+    p.add_argument("--run", metavar="ID", default=None,
+                   help="show per-model, span and query detail for one run (id prefix ok)")
+    p.add_argument("--format", choices=["table", "json"], default="table",
+                   help="output format (default: table)")
 
     args = parser.parse_args()
 
@@ -1167,6 +1177,8 @@ def _dispatch(args, conf):
         cmd_tune_similarity(args, conf)
     elif args.command == "doctor":
         cmd_doctor(args, conf)
+    elif args.command == "runs":
+        runs_report.cmd_runs(args)
 
 
 if __name__ == "__main__":
