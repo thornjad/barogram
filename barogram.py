@@ -255,6 +255,7 @@ def cmd_forecast(args, conf):
             else None
         )
         if needs_history:
+            _confidence.set_run_time(issued_at)
             _confidence.set_spread(
                 _confidence.matched_day_spreads(conn_in, shared_default_matches or [])
             )
@@ -350,7 +351,6 @@ def cmd_dashboard(args, conf):
     conn_out = db.open_output_db(conf.output_db)
     db.run_migrations(conn_out, migrations_dir)
 
-    metrics.instrument_module(db)
     try:
         with metrics.span("dashboard_generate"):
             dash.generate(conn_in, conn_out, output, machine_id=args.machine_id)
@@ -1148,6 +1148,7 @@ def main():
     if args.command in _METRIC_COMMANDS:
         metrics.install_log_timestamps()
         with metrics.session(args.command, db_paths=(conf.output_db,)):
+            metrics.instrument_module(db)
             _dispatch(args, conf)
     else:
         _dispatch(args, conf)

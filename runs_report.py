@@ -240,6 +240,22 @@ def render_table(runs: list[dict], slots: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _machine_line(m0: dict | None, m1: dict | None, ru: dict | None) -> str:
+    """Whole-machine disk traffic and swap across a step, plus the busiest process at its end."""
+    parts = []
+    if m0 and m1 and "disk_mb" in m0 and "disk_mb" in m1:
+        parts.append(f"machine disk {m1['disk_mb'] - m0['disk_mb']:.0f}MB")
+    if m1 and m1.get("swap_used"):
+        parts.append(f"swap {m1['swap_used']}")
+    if ru and ru.get("inblock") is not None:
+        parts.append(f"self inblock {ru['inblock']} majflt {ru.get('majflt')}")
+    top = ((m1 or {}).get("top") or [])
+    others = [t for t in top if t.get("p") not in ("python", "uv")][:2]
+    if others:
+        parts.append("top: " + ", ".join(f"{t['p']} {t['cpu']:.0f}%" for t in others))
+    return ", ".join(parts)
+
+
 def render_detail(run: dict) -> str:
     out = [f"run {run['id']}  {_hhmm(run['start'])}  {run['status']}  total {_dur(run['secs'])}"]
     out.append("")
@@ -261,6 +277,9 @@ def render_detail(run: dict) -> str:
         )
         if pe.get("sizes"):
             out.append("           db: " + ", ".join(f"{k} {v / 1e9:.2f}GB" for k, v in pe["sizes"].items() if v))
+        machine = _machine_line(ps.get("machine"), pe.get("machine"), pe.get("rusage"))
+        if machine:
+            out.append("           " + machine)
     if run["spans"]:
         out += ["", "spans"]
         out += [f"  {s['step']}/{s['name']}: {_dur(s['secs'])}" for s in run["spans"]]
@@ -271,7 +290,10 @@ def render_detail(run: dict) -> str:
             out.append(f"  {m['name']:<30} {m['secs']:>7.1f}s {m['rows']:>5}  {hist:>7}  {m['status']}")
     if run["queries"]:
         out += ["", "slow queries (>= 1s)"]
-        out += [f"  {q['fn']}: {q['secs']:.1f}s" for q in sorted(run["queries"], key=lambda q: -q["secs"])]
+        for q in sorted(run["queries"], key=lambda q: -q["secs"]):
+            rows = "" if q.get("rows") is None else f"  {q['rows']} rows"
+            args = "" if not q.get("args") else f"  args {q['args']}"
+            out.append(f"  {q['fn']}: {q['secs']:.1f}s{rows}{args}")
     return "\n".join(out)
 
 

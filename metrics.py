@@ -15,6 +15,7 @@ import functools
 import json
 import os
 import resource
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -106,14 +107,59 @@ def _timed(fn, name, threshold):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         t0 = time.perf_counter()
+        result = None
         try:
-            return fn(*args, **kwargs)
+            result = fn(*args, **kwargs)
+            return result
         finally:
             secs = time.perf_counter() - t0
             if secs >= threshold:
-                emit("query", step=_state["step"], fn=name, secs=round(secs, 3))
+                emit("query", step=_state["step"], fn=name, secs=round(secs, 3),
+                     rows=_row_count(result), args=_scalar_args(args[1:], kwargs))
 
     return wrapper
+
+
+def _row_count(result) -> int | None:
+    try:
+        return len(result)
+    except TypeError:
+        return None
+
+
+def _scalar_args(args, kwargs) -> list:
+    """Numeric and short string arguments only, so a slow query shows which model/member/window."""
+    vals = list(args) + list(kwargs.values())
+    return [v for v in vals if isinstance(v, (int, float, str)) and not isinstance(v, bool)][:6]
+
+
+def _run_cmd(argv: list[str]) -> str:
+    return subprocess.run(argv, capture_output=True, text=True, timeout=2).stdout
+
+
+@_safe
+def machine_snapshot() -> dict:
+    """What else the machine is doing: swap, cumulative disk traffic, and the busiest processes.
+
+    iostat's totals are cumulative since boot, so the py_end value minus the py_start value is
+    the whole machine's disk traffic during the step, not just barogram's.
+    """
+    snap: dict = {}
+    swap = _run_cmd(["sysctl", "-n", "vm.swapusage"]).split()
+    if "used" in swap:
+        snap["swap_used"] = swap[swap.index("used") + 2]
+    io = _run_cmd(["iostat", "-Id"]).strip().splitlines()
+    if len(io) >= 3:
+        cols = io[-1].split()
+        snap["disk_mb"] = float(cols[-1])
+        snap["disk_xfrs"] = int(cols[-2])
+    ps = _run_cmd(["ps", "-Ao", "pcpu,rss,comm", "-r"]).strip().splitlines()[1:6]
+    top = []
+    for line in ps:
+        pcpu, rss, comm = line.split(None, 2)
+        top.append({"cpu": float(pcpu), "rss_mb": round(int(rss) / 1024), "p": Path(comm).name[:40]})
+    snap["top"] = top
+    return snap
 
 
 def _rusage() -> dict:
@@ -123,6 +169,9 @@ def _rusage() -> dict:
         "utime": round(s.ru_utime + c.ru_utime, 3),
         "stime": round(s.ru_stime + c.ru_stime, 3),
         "majflt": s.ru_majflt + c.ru_majflt,
+        "minflt": s.ru_minflt + c.ru_minflt,
+        "inblock": s.ru_inblock + c.ru_inblock,
+        "oublock": s.ru_oublock + c.ru_oublock,
     }
 
 
@@ -152,7 +201,8 @@ def session(command: str, db_paths=()):
 @_safe
 def _begin(command: str) -> dict:
     _state.update(step=command, counts={}, t0=time.perf_counter())
-    emit("py_start", step=command, pid=os.getpid(), loadavg=[round(x, 2) for x in os.getloadavg()])
+    emit("py_start", step=command, pid=os.getpid(), loadavg=[round(x, 2) for x in os.getloadavg()],
+         machine=machine_snapshot())
     return {"rc": 0, "command": command}
 
 
@@ -166,7 +216,7 @@ def _finish(status: dict, db_paths) -> None:
         if wal is not None:
             sizes[Path(p).name + "-wal"] = wal
     emit("py_end", step=status["command"], rc=status["rc"], wall=round(wall, 3),
-         rusage=_rusage(), counts=_state["counts"], sizes=sizes)
+         rusage=_rusage(), counts=_state["counts"], sizes=sizes, machine=machine_snapshot())
 
 
 class _TimestampedStream:

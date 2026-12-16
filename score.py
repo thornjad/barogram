@@ -3,6 +3,7 @@ import sqlite3
 import time
 
 import db
+import metrics
 
 # barogram variable name -> tempest_obs column name
 # mirrors models/persistence.py VARIABLES; kept separate so scoring
@@ -76,14 +77,15 @@ def run(conn_in: sqlite3.Connection, conn_out: sqlite3.Connection) -> dict:
     found within the matching window, or the relevant obs column was NULL.
     """
     now = int(time.time())
-    unscored = conn_out.execute(
-        """
-        select id, variable, value, valid_at
-        from forecasts
-        where valid_at < ? and scored_at is null
-        """,
-        (now,),
-    ).fetchall()
+    with metrics.span("select_unscored"):
+        unscored = conn_out.execute(
+            """
+            select id, variable, value, valid_at
+            from forecasts
+            where valid_at < ? and scored_at is null
+            """,
+            (now,),
+        ).fetchall()
 
     scorable = [r for r in unscored if r["value"] is not None]
     skipped = len(unscored) - len(scorable)
@@ -93,8 +95,9 @@ def run(conn_in: sqlite3.Connection, conn_out: sqlite3.Connection) -> dict:
     if scorable:
         earliest = min(r["valid_at"] for r in scorable)
         latest = max(r["valid_at"] for r in scorable)
-        raw = db.tempest_obs_range_for_scoring(conn_in, earliest, latest, window_sec=10800)
-        sorted_ts, obs_by_ts = _build_obs_index(raw)
+        with metrics.span("load_obs"):
+            raw = db.tempest_obs_range_for_scoring(conn_in, earliest, latest, window_sec=10800)
+            sorted_ts, obs_by_ts = _build_obs_index(raw)
 
     scored_rows = []
     for row in scorable:
@@ -122,6 +125,7 @@ def run(conn_in: sqlite3.Connection, conn_out: sqlite3.Connection) -> dict:
         })
 
     if scored_rows:
-        db.update_scored_forecasts(conn_out, scored_rows)
+        with metrics.span("update_scored"):
+            db.update_scored_forecasts(conn_out, scored_rows)
 
     return {"scored": len(scored_rows), "skipped": skipped}

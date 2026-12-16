@@ -284,6 +284,26 @@ def update_scored_forecasts(conn: sqlite3.Connection, rows: list[dict]) -> None:
 
 
 def score_summary(conn: sqlite3.Connection) -> list:
+    # reads score_rollup (migration 076), kept exact by triggers on forecasts, rather than
+    # scanning every scored row
+    return conn.execute(
+        """
+        select r.model_id, m.name as model, m.type, r.member_id, mem.name as member_name,
+               r.variable, r.lead_hours,
+               r.n as n,
+               case when r.n_mae > 0 then r.sum_mae / r.n_mae end as avg_mae,
+               case when r.n_err > 0 then r.sum_err / r.n_err end as avg_bias
+        from score_rollup r
+        join models m on m.id = r.model_id
+        left join members mem on mem.model_id = r.model_id and mem.member_id = r.member_id
+        where r.n > 0
+        order by r.model_id, r.member_id, r.variable, r.lead_hours
+        """
+    ).fetchall()
+
+
+def _score_summary_scan(conn: sqlite3.Connection) -> list:
+    """score_summary computed by scanning forecasts directly; the rollup's reference."""
     return conn.execute(
         """
         select f.model_id, f.model, m.type, f.member_id, mem.name as member_name,
@@ -801,6 +821,8 @@ def ensemble_skill_daily(
     snapshot_hour: int = 11,
     key_leads: tuple[int, ...] = (1, 6, 12, 18, 24),
     model_id: int = 100,
+    variables: tuple[str, ...] = ("temperature", "dewpoint"),
+    min_coverage: float = 0.5,
 ) -> dict:
     """Daily trailing-window forecast skill for one model vs climatological_mean (id 2).
 
@@ -810,6 +832,11 @@ def ensemble_skill_daily(
     skill per pair, averaged over key_leads x variables. A point only appears once its full
     window of history exists.
 
+    The ensemble stopped forecasting pressure on 2026-09-09, so pressure is not a default
+    variable. A pair is also skipped when the model has fewer than min_coverage x the climo
+    sample count: a handful of stale samples would otherwise carry a full pair's weight in
+    the average and make the series jump when they age out of the window.
+
     Returns {"days": ["YYYY-MM-DD", ...], "series": {window_days: [skill | None, ...]}}.
     """
     from collections import defaultdict
@@ -817,17 +844,18 @@ def ensemble_skill_daily(
 
     central = ZoneInfo("America/Chicago")
     lead_ph = ",".join("?" * len(key_leads))
+    var_ph = ",".join("?" * len(variables))
     rows = conn.execute(
         f"""
         select issued_at, model_id, variable, lead_hours, sum(mae) as s, count(mae) as n
         from forecasts
         where scored_at is not null and member_id = 0
           and model_id in (2, ?)
-          and variable in ('temperature', 'dewpoint', 'pressure')
+          and variable in ({var_ph})
           and lead_hours in ({lead_ph})
         group by issued_at, model_id, variable, lead_hours
         """,
-        (model_id, *key_leads),
+        (model_id, *variables, *key_leads),
     ).fetchall()
     if not rows:
         return {"days": [], "series": {w: [] for w in windows}}
@@ -863,7 +891,7 @@ def ensemble_skill_daily(
             if mid != model_id or n == 0:
                 continue
             c = tot.get((2, var, lead))
-            if not c or c[1] == 0 or c[0] == 0:
+            if not c or c[1] == 0 or c[0] == 0 or n < min_coverage * c[1]:
                 continue
             skills.append((1.0 - (s / n) / (c[0] / c[1])) * 100.0)
         return sum(skills) / len(skills) if skills else None
