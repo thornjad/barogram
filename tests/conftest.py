@@ -20,6 +20,14 @@ _DEFAULT_TEST_SPREAD = 2.0  # arbitrary positive spread, applied to every
 
 
 @pytest.fixture(autouse=True)
+def _metrics_off(monkeypatch, tmp_path_factory):
+    """Keep tests from writing run metrics into the real ~/Library/Logs/barogram."""
+    monkeypatch.setenv("BAROGRAM_METRICS", "0")
+    monkeypatch.setenv("BAROGRAM_LOG_DIR", str(tmp_path_factory.mktemp("metrics-log")))
+    monkeypatch.delenv("BAROGRAM_RUN_ID", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _spread_default():
     """models/_confidence.py's confidence math now reads its natural-variability
     yardstick from a module-level registry (set_spread) instead of computing one
