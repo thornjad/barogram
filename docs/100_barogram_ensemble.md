@@ -65,7 +65,10 @@ model uses, no special case for being the meta-ensemble. Each contributing base
 model's own confidence, already computed by that model against its own scored
 history, flows straight in via `ensemble_inputs`'s `confidence` column; the ensemble
 doesn't compute confidence itself, it only combines what its members already report.
-See [confidence.md](confidence.md) for the full design.
+The one addition is recent skill: `blend_cells` also scales each model's influence by how
+it has done over the last few hours against the other models (hot hand and cold hand, fading
+out by +8 h), and it blends on each model's confidence from before recent skill lifted it.
+See [confidence.md](confidence.md) for the full design and "Recent skill" for why.
 
 ## Missing values
 

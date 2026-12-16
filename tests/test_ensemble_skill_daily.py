@@ -12,11 +12,11 @@ def _epoch(y, m, d, h):
     return int(datetime.datetime(y, m, d, h, tzinfo=_CT).timestamp())
 
 
-def _seed(conn, issued_at, model_id, mae):
+def _seed(conn, issued_at, model_id, mae, variable="temperature"):
     conn.execute(
         "insert into forecasts (model_id, model, member_id, issued_at, valid_at, lead_hours,"
-        " variable, value, mae, scored_at) values (?, 'm', 0, ?, ?, 1, 'temperature', 1.0, ?, ?)",
-        (model_id, issued_at, issued_at + 3600, mae, issued_at + 7200),
+        " variable, value, mae, scored_at) values (?, 'm', 0, ?, ?, 1, ?, 1.0, ?, ?)",
+        (model_id, issued_at, issued_at + 3600, variable, mae, issued_at + 7200),
     )
 
 
@@ -46,3 +46,33 @@ def test_before_snapshot_uses_yesterday():
         _seed(conn, t, 100, 1.0)
     out = db.ensemble_skill_daily(conn, _epoch(2026, 1, 2, 10), windows=(1,), key_leads=(1,))
     assert out["days"][-1] == "2026-01-01"
+
+
+def _seed_pressure_then_stop(conn):
+    # climo + ensemble temperature every day (50% skill); ensemble pressure only on day 1
+    # (95% skill) while climo keeps forecasting it, like the ensemble after pressure was cut
+    for day in range(1, 6):
+        t = _epoch(2026, 1, day, 10)
+        _seed(conn, t, 2, 2.0)
+        _seed(conn, t, 100, 1.0)
+        _seed(conn, t, 2, 2.0, "pressure")
+    _seed(conn, _epoch(2026, 1, 1, 10), 100, 0.1, "pressure")
+
+
+def test_pressure_excluded_by_default():
+    conn = make_output_db()
+    _seed_pressure_then_stop(conn)
+    out = db.ensemble_skill_daily(conn, _epoch(2026, 1, 5, 12), windows=(3,), key_leads=(1,))
+    assert out["series"][3][2:] == [50.0, 50.0, 50.0]
+
+
+def test_sparse_pair_does_not_make_series_jump():
+    conn = make_output_db()
+    _seed_pressure_then_stop(conn)
+    out = db.ensemble_skill_daily(
+        conn, _epoch(2026, 1, 5, 12), windows=(3,), key_leads=(1,),
+        variables=("temperature", "pressure"),
+    )
+    # day-1 pressure sample (1 of 3 climo samples) is under the coverage floor, so it
+    # never inflates the average and nothing changes when it leaves the window
+    assert out["series"][3][2:] == [50.0, 50.0, 50.0]

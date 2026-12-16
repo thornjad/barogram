@@ -43,6 +43,18 @@ _CONFIDENCE_FLOOR = 0.001        # 0.1%, not 10% -- a member reporting genuine 0
                                  # so it's never fully excluded, but a member that says
                                  # "I don't know what I'm doing" should count for almost
                                  # nothing, not a full tenth of a confident member's weight
+# --- recent skill ("hot hand" / "cold hand"): experimental, backtested 2026-12 on 30 days ---
+_RECENT_WINDOW_SEC = 12 * 3600   # a member's realized errors from the last 12 h count as recent
+_RECENT_TAU_H = 3.0              # ... each weighted by exp(-age / tau), age since its valid time
+_RECENT_MIN_ROWS = 2             # fewer realized errors than this and recent skill is unknown
+_RECENT_TAPER_H = 8.0            # the effect fades linearly to nothing at this lead: skill persistence
+                                 # fades, and past +8 h it hurt dewpoint in the backtest
+_RECENT_LIFT_WEIGHT = 0.5        # stored confidence moves this share (at lead 0) toward recent skill
+_RECENT_LIFT_LEVEL = 0.6         # ... which reads as q * this, q = 1 / (1 + R^2), R = 1 when typical
+_RECENT_BETA = 4.0               # blend influence is scaled by exp(-beta * taper * (R - median R))
+_RECENT_MIN_PEERS = 3            # a blend needs this many members with a known R, else it is unchanged
+_run_time: int | None = None     # set once per run by set_run_time; None turns recent skill off
+
 _TREND_WINDOW_SEC = 3 * 3600     # how far back each trend delta looks
 _MATCH_HOUR_TOLERANCE_SEC = 90 * 60  # a matched day's own nearest-clock-time snapshot
                                  # only pulls in this model's scored runs within this
@@ -210,7 +222,50 @@ class CellHistory:
             g[0].append(r["issued_at"])
             g[1].append(r["mae"])
         self._groups = groups
+        self._real_counts = {key: len(g[0]) for key, g in groups.items()}
         self._arrays: dict[tuple[str, int], tuple] = {}
+        self._recent_cache: dict[tuple[str, int], float | None] = {}
+
+    def recent_index(self, variable: str, now: int) -> float | None:
+        """How the member has done lately against how it usually does, for one variable: the
+        recency-weighted mean of |error| / the cell's usual |error| over the realized forecasts
+        (valid time in the last _RECENT_WINDOW_SEC, scored) of earlier runs. About 1 is typical,
+        below 1 is a hot hand, above 1 a cold one. None when fewer than _RECENT_MIN_ROWS usable
+        errors exist. Reads real scored rows only, never history_fill's synthetic ones, and
+        takes each cell's usual error from the member's whole history, so a cell with
+        _MIN_HISTORY_DAYS distinct days or fewer has no yardstick and its rows are skipped."""
+        key = (variable, now)
+        if key in self._recent_cache:
+            return self._recent_cache[key]
+        total = weight = 0.0
+        count = 0
+        for var, lead in list(self._groups):
+            if var != variable:
+                continue
+            cell = self.cell(var, lead)
+            # the filled rows live in the same group; the real rows are the ones at the
+            # front, in history order, and their count is what the constructor saw
+            n_real = self._real_counts.get((var, lead), 0)
+            if cell is None or n_real == 0:
+                continue
+            issued, mae, _ = cell
+            issued, mae = issued[:n_real], mae[:n_real]
+            if np.unique(issued // 86400).size <= _MIN_HISTORY_DAYS:
+                continue
+            usual = float(mae.mean())
+            if usual <= 0:
+                continue
+            valid = issued + lead * 3600
+            use = (issued < now) & (valid <= now) & (valid >= now - _RECENT_WINDOW_SEC)
+            if not use.any():
+                continue
+            w = np.exp(-((now - valid[use]) / 3600.0) / _RECENT_TAU_H)
+            total += float((w * mae[use] / usual).sum())
+            weight += float(w.sum())
+            count += int(use.sum())
+        result = total / weight if count >= _RECENT_MIN_ROWS and weight > 0 else None
+        self._recent_cache[key] = result
+        return result
 
     def add_filled(self, variable: str, lead_hours: int, issued, mae) -> None:
         """Append synthetic rows (history_fill.py) to a cell, before the cell is first read."""
@@ -232,6 +287,68 @@ class CellHistory:
             arrays = self._arrays[key] = (issued, np.array(g[1], dtype=float),
                                           np.unique(issued // 86400).size)
         return arrays
+
+
+def set_run_time(issued_at: int | None) -> None:
+    """Call once per forecast run before computing any confidence, like set_spread. Recent
+    skill is measured against this moment; None (the default) turns it off, so a caller that
+    never sets it, such as a unit test of the matched-day formula, sees no change."""
+    global _run_time
+    _run_time = issued_at
+
+
+class Conf(float):
+    """A confidence that also carries the member's recent skill into a blend. It is an ordinary
+    float everywhere (stored in the DB, compared, averaged), so models need no changes: only
+    _inject reads `recent` (R, see CellHistory.recent_index) and `taper` (see recent_taper) and
+    scales the member's influence by how it is doing against its peers. The float value is the
+    stored confidence, lifted by recent skill; `base` is the confidence before that lift, which
+    is what the blend uses, because the backtest found lifting the blend's own input dilutes
+    the reweighting (ensemble leads 1-3 temperature: -7.5% with base, -3.5% with the lift).
+    Any arithmetic on a Conf returns a plain float, which is the safe loss: no recent skill,
+    the old behavior."""
+
+    def __new__(cls, value, recent=None, taper=0.0, base=None):
+        obj = super().__new__(cls, value)
+        obj.recent = recent
+        obj.taper = taper
+        obj.base = value if base is None else base
+        return obj
+
+
+def recent_taper(lead_hours: int) -> float:
+    """1 at lead 0, falling linearly to 0 at _RECENT_TAPER_H hours, and 0 beyond."""
+    return max(0.0, 1.0 - lead_hours / _RECENT_TAPER_H)
+
+
+def recent_state(history: "list[dict] | CellHistory", variable: str, lead_hours: int):
+    """(R, taper) for a member at a lead, or (None, 0.0) when recent skill is off, unknown or
+    already tapered away."""
+    taper = recent_taper(lead_hours)
+    if _run_time is None or taper <= 0:
+        return None, 0.0
+    hist = history if isinstance(history, CellHistory) else CellHistory(history)
+    r = hist.recent_index(variable, _run_time)
+    return (r, taper) if r is not None else (None, 0.0)
+
+
+def lift_confidence(conf: float, recent: float | None, taper: float) -> float:
+    """Move a stored confidence toward the member's recent skill, both ways: a hot hand lifts
+    it, a cold hand lowers it, and the weight of that shrinks to nothing by _RECENT_TAPER_H
+    hours. With no recent skill, or no taper, the confidence is returned unchanged."""
+    if recent is None or taper <= 0:
+        return conf
+    w = _RECENT_LIFT_WEIGHT * taper
+    return (1.0 - w) * conf + w * _RECENT_LIFT_LEVEL / (1.0 + recent * recent)
+
+
+def unlift_confidence(conf: float, recent: float | None, taper: float) -> float:
+    """The confidence before lift_confidence moved it, for a stored value whose member's R and
+    taper are known (the ensemble reads base models' stored, lifted confidences)."""
+    if recent is None or taper <= 0:
+        return conf
+    w = _RECENT_LIFT_WEIGHT * taper
+    return max(0.0, (conf - w * _RECENT_LIFT_LEVEL / (1.0 + recent * recent)) / (1.0 - w))
 
 
 def as_pairs(matches) -> list[tuple[int, float]]:
@@ -275,6 +392,10 @@ def confidence_for_cell(history: "list[dict] | CellHistory", variable: str, lead
 
         confidence = q * e(n_eff)
 
+    then, inside the first _RECENT_TAPER_H hours of lead, moved toward how the member has
+    done over the last few hours (lift_confidence): recent evidence, same as a matched day,
+    but about today instead of days like it.
+
     For each match that has any scored run of this member near it (within
     _MATCH_HOUR_TOLERANCE_SEC, averaged into one piece of evidence so back-to-back runs
     never count twice) the performance is exp(-2 z^2), z being its error over the
@@ -288,10 +409,11 @@ def confidence_for_cell(history: "list[dict] | CellHistory", variable: str, lead
     (variable, lead_hours) -> float | None (see own_spread). None (the default) reads the
     shared one. A missing or non-positive override gives 0.0, like the shared one.
 
-    Returns 0.0 for a cell with no scored history, a history spanning
+    The matched-day part is 0.0 for a cell with no scored history, a history spanning
     _MIN_HISTORY_DAYS distinct days or fewer, a cell with no known spread, or no match
-    with a scored run near it. Every forecast row gets a real confidence number; this
-    function never returns None, and never 1.0.
+    with a scored run near it; the result is then 0.0 unless recent skill (set_run_time,
+    leads under _RECENT_TAPER_H) lifts it. Every forecast row gets a real confidence
+    number; this function never returns None, and never 1.0.
 
     IMPORTANT for every caller: this function's result is specific to one
     (variable, lead_hours) cell. Any caller storing results across
@@ -299,6 +421,14 @@ def confidence_for_cell(history: "list[dict] | CellHistory", variable: str, lead
     together, never by variable alone.
     """
     hist = history if isinstance(history, CellHistory) else CellHistory(history)
+    base = _matched_confidence(hist, variable, lead_hours, matches, spread)
+    recent, taper = recent_state(hist, variable, lead_hours)
+    return lift_confidence(base, recent, taper)
+
+
+def _matched_confidence(hist: "CellHistory", variable: str, lead_hours: int,
+                        matches: list, spread) -> float:
+    """confidence_for_cell's matched-day formula, q * e(n_eff), before recent skill."""
     cell = hist.cell(variable, lead_hours)
     if cell is None or cell[2] <= _MIN_HISTORY_DAYS:
         return 0.0
@@ -451,12 +581,18 @@ def member_confidences(member_history: dict[int, list[dict]] | None,
                         default_matches: list | None,
                         member_ids: list[int], variable: str, lead_hours: int,
                         matched_ts_by_mid: dict[int, list] | None = None,
-                        spread=None) -> dict[int, float]:
+                        spread=None, recent_in_blend: bool = True) -> dict[int, float]:
     """
     Shared per-member confidence computation, called once per (variable,
     lead_hours) cell. member_history/default_matches being None degrades
     every member to 0.0, which every combine_pattern function already
     treats as "no basis to trust this member right now."
+
+    Each value is a Conf: the stored confidence, which already includes recent skill
+    (confidence_for_cell), carrying the member's R so combine_pattern can also scale its
+    influence against its peers. recent_in_blend=False returns plain floats instead, for the
+    blends whose recent-skill reweighting has not been backtested (meta_forecast,
+    external_corrected).
 
     matched_ts_by_mid, when given, overrides default_matches for specific
     member_ids -- only analog.py and full_state_analog.py use this, since
@@ -471,7 +607,11 @@ def member_confidences(member_history: dict[int, list[dict]] | None,
     for mid in member_ids:
         history = (member_history or {}).get(mid, [])
         matched_ts = (matched_ts_by_mid or {}).get(mid, default_matches or [])
-        result[mid] = confidence_for_cell(history, variable, lead_hours, matched_ts, spread)
+        hist = history if isinstance(history, CellHistory) else CellHistory(history)
+        base = _matched_confidence(hist, variable, lead_hours, matched_ts, spread)
+        recent, taper = recent_state(hist, variable, lead_hours)
+        conf = lift_confidence(base, recent, taper)
+        result[mid] = Conf(conf, recent, taper, base) if recent_in_blend else conf
     return result
 
 
@@ -484,6 +624,22 @@ def _equal_mean_fallback(pairs: list[tuple[int, float]],
     vals = [v for _, v in pairs]
     confs = [c for mid, _ in pairs if (c := confidences.get(mid)) is not None]
     return (sum(vals) / len(vals) if vals else None, average_confidence(confs))
+
+
+def _recent_multipliers(pairs: list[tuple[int, float]],
+                        confidences: dict[int, float | None]) -> dict[int, float]:
+    """Each member's influence scale from how it is doing against its peers: exp(-beta * taper *
+    (R - median R)), so a member doing better than the middle one counts for more and one doing
+    worse counts for less, fading to nothing at _RECENT_TAPER_H hours of lead. Only members
+    whose confidence is a Conf with an R take part, the median is over those members, and a
+    blend with fewer than _RECENT_MIN_PEERS of them is left unchanged. Applied after the
+    confidence floor, so a member at the floor can still move."""
+    recents = {mid: (c.recent, c.taper) for mid, _ in pairs
+               if isinstance(c := confidences.get(mid), Conf) and c.recent is not None and c.taper > 0}
+    if len(recents) < _RECENT_MIN_PEERS:
+        return {}
+    median = float(np.median([r for r, _ in recents.values()]))
+    return {mid: math.exp(-_RECENT_BETA * taper * (r - median)) for mid, (r, taper) in recents.items()}
 
 
 def _inject(pairs: list[tuple[int, float]], member_weights: dict[int, float],
@@ -500,12 +656,14 @@ def _inject(pairs: list[tuple[int, float]], member_weights: dict[int, float],
     # of evidence, same "nothing to base trust on" case confidence_for_cell's
     # own no-evidence branch returns 0.0 for, not a neutral 0.5 guess
     group_avg = sum(known) / len(known) if known else 0.0
+    mult = _recent_multipliers(pairs, confidences)
     infl = []
     for mid, v in pairs:
         w = member_weights[mid]
         c = confidences.get(mid)
-        eff = max(c if c is not None else group_avg, _CONFIDENCE_FLOOR)
-        infl.append((w * eff, v, c))
+        used = c.base if isinstance(c, Conf) else c
+        eff = max(used if used is not None else group_avg, _CONFIDENCE_FLOOR)
+        infl.append((w * eff * mult.get(mid, 1.0), v, c))
     total_infl = sum(i for i, _, _ in infl)
     if total_infl <= 0:
         return _equal_mean_fallback(pairs, confidences)

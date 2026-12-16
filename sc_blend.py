@@ -14,6 +14,10 @@ from db import RAW_MIX_ID
 from models._utils import _sector
 
 
+def _plain(confidence):
+    return None if confidence is None else float(confidence)
+
+
 def apply(rows: list[dict], *, sc_members: list[tuple[int, str]],
           weights: dict | None) -> list[dict]:
     """Return rows with a raw_mix row added and member 0 blended, per cell.
@@ -63,8 +67,9 @@ def apply(rows: list[dict], *, sc_members: list[tuple[int, str]],
 
         pairs = [(RAW_MIX_ID, raw_row["value"])] + [(r["member_id"], r["value"]) for r in sc_pairs]
         member_weights = {RAW_MIX_ID: w_raw, **{r["member_id"]: stored(r["member_id"]) for r in sc_pairs}}
-        confidences = {RAW_MIX_ID: raw_row.get("confidence"),
-                       **{r["member_id"]: r.get("confidence") for r in sc_pairs}}
+        # plain floats: recent-skill reweighting is backtested for the member blend, not this one
+        confidences = {RAW_MIX_ID: _plain(raw_row.get("confidence")),
+                       **{r["member_id"]: _plain(r.get("confidence")) for r in sc_pairs}}
         # confidence only weights the value here. member 0's own confidence is never an average
         # of its inputs' confidences; cmd_forecast computes it from member 0's own history.
         value, _ = _confidence.combine_pattern(pairs, member_weights, confidences)

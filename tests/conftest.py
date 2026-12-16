@@ -41,8 +41,10 @@ def _spread_default():
         for lead_hours in range(1, 25)
     })
     _confidence._candidate_days = _confidence._EVIDENCE_REF_DAYS
+    _confidence.set_run_time(None)
     yield
     _confidence.set_spread({})
+    _confidence.set_run_time(None)
     _confidence._candidate_days = _confidence._EVIDENCE_REF_DAYS
 
 

@@ -384,7 +384,8 @@ def run(obs, issued_at: int, *, conn_out, weights=None, member_history=None,
                                   spread_ref[variable], fits[variable],
                                   earlier_by_variable.get(variable, []), issued_at, valid_at)
         derived_confidence = _confidence.member_confidences(
-            member_history, default_matches, list(derived), variable, lead)
+            member_history, default_matches, list(derived), variable, lead,
+            recent_in_blend=False)
         member_rows.extend(
             _member_row(member_id, issued_at, valid_at, lead, variable, value,
                         derived_confidence[member_id])
@@ -404,7 +405,8 @@ def run(obs, issued_at: int, *, conn_out, weights=None, member_history=None,
 
         sc_confidence = _confidence.member_confidences(
             member_history, default_matches,
-            [SELF_CORRECTION_MEMBER, SELF_CORRECTION_FAST_MEMBER], variable, lead)
+            [SELF_CORRECTION_MEMBER, SELF_CORRECTION_FAST_MEMBER], variable, lead,
+            recent_in_blend=False)
         for member_id, window in ((SELF_CORRECTION_MEMBER, None),
                                   (SELF_CORRECTION_FAST_MEMBER, _FAST_WINDOW_DAYS)):
             kwargs = {} if window is None else {"window_days": window}

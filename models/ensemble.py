@@ -22,12 +22,24 @@ NEEDS_MATCH_HISTORY = True
 _SELF_CORRECTION_MEMBER = 101
 
 
-def blend_cells(inputs: list, weights: dict | None = None) -> dict:
+def _blend_confidence(stored, recent, taper):
+    """A base model's stored (already lifted) confidence, carrying its recent skill and the
+    confidence before the lift into the blend."""
+    return _confidence.Conf(stored, recent, taper, _confidence.unlift_confidence(stored, recent, taper))
+
+
+def blend_cells(inputs: list, weights: dict | None = None, recent=None) -> dict:
     """Group ensemble_inputs rows by (variable, lead_hours) and compute the
     weighted, confidence-adjusted blend each cell would produce.
 
     Returns {(variable, lead_hours): {"valid_at", "model_values", "mean",
     "confidence"}}; model_values is {model_id: (value, valid_at, confidence)}.
+
+    recent, when given, is a callable (model_id, variable, lead_hours) -> (R, taper) for
+    how that base model has done lately (see _confidence.recent_state). Its confidence
+    then carries that into the blend, which scales each model's influence by how it is
+    doing against its peers. The stored confidence is unchanged (each base model's own
+    member 0 confidence already includes recent skill).
 
     Pulled out of run() so the blend math lives in one place.
     """
@@ -51,6 +63,11 @@ def blend_cells(inputs: list, weights: dict | None = None) -> dict:
             for mid in model_values
         }
         confidences = {mid: c for mid, (_, _, c) in model_values.items()}
+        if recent is not None:
+            confidences = {
+                mid: c if c is None else _blend_confidence(c, *recent(mid, variable, lead_hours))
+                for mid, c in confidences.items()
+            }
         mean, group_confidence = _confidence.combine_pattern(valid_pairs, member_weights, confidences)
 
         blended[(variable, lead_hours)] = {
@@ -83,7 +100,8 @@ def run(obs, issued_at: int, *, conn_out, weights=None, member_history=None,
     if not inputs:
         return []
 
-    blended = blend_cells(inputs, weights)
+    blended = blend_cells(inputs, weights, recent=lambda mid, variable, lead: _confidence.recent_state(
+        (member_history or {}).get(mid, []), variable, lead))
 
     rows = []
     for (variable, lead_hours), cell in blended.items():

@@ -272,7 +272,8 @@ def run(obs, issued_at: int, *, conn_in, conn_out, conf,
 
         for variable in _VARIABLES:
             member_confidence_by_cell = _confidence.member_confidences(
-                member_history, default_matches, _ALL_MEMBERS, variable, lead
+                member_history, default_matches, _ALL_MEMBERS, variable, lead,
+                recent_in_blend=False,
             )
             nws_confidence = _confidence.average_confidence(
                 [member_confidence_by_cell.get(mid) for mid in _NWS_MEMBERS]
