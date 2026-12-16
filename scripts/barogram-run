@@ -1,0 +1,65 @@
+#!/bin/bash
+# Primary barogram run: score -> tune (weekly) -> forecast -> dashboard -> prune (weekly),
+# gated on each step except the weekly ones.
+# Invoked from launchd; avoids `cd`/`cp` into ~/Documents (TCC denies shell
+# access to ~/Documents from launchd's bare /bin/bash — see thornlog note
+# id df971ea7). All Documents access happens inside uv/barogram, not bash.
+#
+# Tracked in the barogram repo; ~/.local/bin/barogram-run is a symlink to this file.
+# Metrics: this wrapper writes run_start/step/run_end events to
+# ~/Library/Logs/barogram/metrics-YYYY-MM-DD.jsonl; barogram itself adds the inner detail
+# (see metrics.py). Every metrics write is best-effort and can never change a step's result.
+# Logs are daily files, kept 30 days, so no rotation signal is needed.
+
+UV=${BAROGRAM_UV:-/opt/homebrew/bin/uv}
+PROJECT=/Users/jmt/src/barogram
+CONFIG=/Users/jmt/src/barogram/barogram.toml
+LOGDIR="$HOME/Library/Logs/barogram"
+DAY=$(date +%F)
+KEEP_DAYS=30
+
+mkdir -p "$LOGDIR" 2>/dev/null
+exec >>"$LOGDIR/barogram-$DAY.log" 2>>"$LOGDIR/barogram-error-$DAY.log"
+
+export BAROGRAM_RUN_ID="$(date +%Y%m%dT%H%M%S)-$$"
+METRICS="$LOGDIR/metrics-$DAY.jsonl"
+FAILED_STEP=""
+
+emit() { # emit <json fields after run id/ev>; best-effort
+  { printf '{"t":%s,"run":"%s",%s}\n' "$(date +%s)" "$BAROGRAM_RUN_ID" "$1" >>"$METRICS"; } 2>/dev/null || true
+}
+
+step() { # step <name> <command...>: run, time it, return the command's own status
+  local name=$1 t0 t1 rc
+  shift
+  t0=$(date +%s)
+  "$@"
+  rc=$?
+  t1=$(date +%s)
+  emit "\"ev\":\"step\",\"step\":\"$name\",\"t0\":$t0,\"t1\":$t1,\"rc\":$rc"
+  [ $rc -ne 0 ] && FAILED_STEP=$name
+  return $rc
+}
+
+finish() {
+  local rc=$?
+  [ $rc -eq 0 ] && FAILED_STEP=""
+  emit "\"ev\":\"run_end\",\"rc\":$rc,\"failed_step\":\"$FAILED_STEP\""
+  { find "$LOGDIR" -type f \( -name 'barogram-20*.log' -o -name 'barogram-error-20*.log' \
+      -o -name 'metrics-20*.jsonl' \) -mtime +"$KEEP_DAYS" -delete; } 2>/dev/null || true
+}
+trap finish EXIT
+trap 'exit 143' TERM
+
+BOOT=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*{ sec = \([0-9]*\),.*/\1/p')
+emit "\"ev\":\"run_start\",\"pid\":$$,\"boot_time\":${BOOT:-null}"
+echo "=== run $BAROGRAM_RUN_ID started $(date '+%F %T %Z')"
+
+step score "$UV" run --project "$PROJECT" barogram --config "$CONFIG" score || exit 1
+# Weekly: --if-due runs only if not yet run since the latest Monday 09:00 local,
+# so a missed 09:00 run is caught by a later one and next week still anchors to
+# Monday 09:00. A failure here must not block the forecast.
+step tune "$UV" run --project "$PROJECT" barogram --config "$CONFIG" tune --if-due || true
+step forecast "$UV" run --project "$PROJECT" barogram --config "$CONFIG" forecast || exit 1
+step dashboard "$UV" run --project "$PROJECT" barogram --config "$CONFIG" dashboard || exit 1
+step prune "$UV" run --project "$PROJECT" barogram --config "$CONFIG" prune --if-due || true

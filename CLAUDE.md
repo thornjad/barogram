@@ -19,6 +19,7 @@ Always use `uv run barogram <command>`. Never invoke Python directly.
 | `insights`   | Emit forecast + accuracy summary as JSON (or `--format table`). `--calibration` adds a confidence-calibration section (slow, about a minute: scans every scored row): per 10-point band of stated confidence, row count, hit rate inside 2 °F / 2 °F / 1.5 hPa, mean error |
 | `tune-similarity` | Backtest candidate analog-matching feature-weight vectors against held-out skill |
 | `doctor` | Check for orphaned members and report next free migration/member_id |
+| `runs` | Report scheduled-run timings from the metrics files: per-run and per-step durations, skipped or missed launchd slots (`--days N`, `--run ID` for per-model/span/slow-query detail, `--format json`) |
 
 There is no `run` subcommand. `make run` composes the full cycle — `score`, then
 `forecast`, then `dashboard`, then `prune` — as separate steps, and stops if `forecast`
@@ -47,6 +48,18 @@ aren't reclaimed until `auto_vacuum=incremental` is enabled, which needs a one-t
 full `VACUUM` on the existing db (`sqlite3 barogram.db "pragma auto_vacuum=incremental; vacuum;"`,
 needs ~1.5GB free disk headroom and briefly locks the db) — `prune` runs
 `pragma incremental_vacuum` every time regardless, but it's a no-op until that's done.
+
+### Run metrics and logs
+
+`metrics.py` appends JSONL events to `~/Library/Logs/barogram/metrics-YYYY-MM-DD.jsonl`
+(never to barogram.db): `py_start`/`py_end` per command (wall, rusage, counts, db sizes),
+`span`, `model` and `query` (dashboard db calls over 1 s) events. `scripts/barogram-run`
+(symlinked from `~/.local/bin/barogram-run`) adds `run_start`/`step`/`run_end` with a
+shared `BAROGRAM_RUN_ID`, and writes daily `barogram-DATE.log` / `barogram-error-DATE.log`
+files with 30-day cleanup (log lines get timestamps when not a terminal). Metrics code
+swallows its own errors; `BAROGRAM_METRICS=0` disables it (tests do). Skipped triggers
+are inferred by `runs` from the plist schedule versus recorded runs. Never add metrics
+writes to barogram.db or a call that can raise into a step.
 
 ### Data investigation with `query`
 
@@ -308,6 +321,8 @@ node screenshots/capture.js
 - `barogram.py` — CLI entry point; `_MODELS` list controls which models run
 - `db.py` — all database access; input DB is read-only, output DB is read-write
 - `config.py` — loads `barogram.toml`
+- `metrics.py` / `runs_report.py` — run metrics emitter and the `runs` report (see Run metrics and logs)
+- `scripts/barogram-run` — the launchd wrapper (tracked here, symlinked to `~/.local/bin/`)
 - `sc_blend.py` — blends a model's self-correction members into its member 0 (see docs/self_correction.md)
 - `history_fill.py` — builds each member's confidence history, interpolating scored forecasts at the lead hours between 0/6/12/18/24 so hourly cells get the evidence the 6-hour leads have (see docs/confidence.md "Filled history")
 - `score.py` — matches forecasts to observations within ±30 min
