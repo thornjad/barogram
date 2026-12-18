@@ -270,6 +270,14 @@ def cmd_forecast(args, conf):
     sc_blend_models = db.sc_blend_models(conn_out)
     total_rows = 0
     failed = []
+    pending: list[dict] = []
+
+    def flush_pending():
+        # one transaction per batch: cold-cache commits were 10-100 s each when written per model
+        if pending:
+            db.insert_forecasts(conn_out, pending)
+            pending.clear()
+
     for model in _MODELS:
         model_t0 = time.perf_counter()
         hist_secs = None
@@ -281,6 +289,8 @@ def cmd_forecast(args, conf):
                 kwargs["conn_in"] = conn_in
             if getattr(model, "NEEDS_CONN_OUT", False):
                 kwargs["conn_out"] = conn_out
+            if getattr(model, "READS_RUN_ROWS", False):
+                flush_pending()
             if getattr(model, "NEEDS_WEIGHTS", False):
                 kwargs["weights"] = db.load_weights(conn_out, model.MODEL_ID)
             if getattr(model, "NEEDS_ALL_OBS", False):
@@ -311,7 +321,7 @@ def cmd_forecast(args, conf):
                     failed.append(f"{model.MODEL_NAME} (stage two)")
             if not getattr(model, "STATES_OWN_MEMBER_ZERO_CONFIDENCE", False):
                 _member_zero_confidence(rows, kwargs.get("member_history"), shared_default_matches)
-            db.insert_forecasts(conn_out, rows)
+            pending.extend(rows)
             total_rows += len(rows)
             print(f"  {model.MODEL_NAME}: {len(rows)} rows")
             metrics.model(model.MODEL_NAME, time.perf_counter() - model_t0, len(rows),
@@ -322,6 +332,13 @@ def cmd_forecast(args, conf):
             failed.append(model.MODEL_NAME)
             metrics.model(model.MODEL_NAME, time.perf_counter() - model_t0, 0,
                           status="error", hist_secs=hist_secs)
+
+    try:
+        flush_pending()
+    except Exception as e:
+        print(f"forecast insert ERROR — {e}", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        sys.exit(1)
 
     metrics.count(forecast_rows=total_rows, failed_models=len(failed))
     if total_rows == 0:

@@ -26,6 +26,7 @@ MODEL_ID = 300
 MODEL_NAME = "meta_forecast"
 MODEL_TYPE = "meta"
 NEEDS_CONN_OUT = True
+READS_RUN_ROWS = True  # reads this run's base-model rows from the db, so barogram.py flushes pending inserts first
 NEEDS_WEIGHTS = True
 NEEDS_MATCH_HISTORY = True
 
