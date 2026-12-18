@@ -75,20 +75,22 @@ def run(conn_in: sqlite3.Connection, conn_out: sqlite3.Connection) -> dict:
 
     Returns {"scored": N, "skipped": M} where skipped means no Tempest obs was
     found within the matching window, or the relevant obs column was NULL.
+    Abstained forecasts (value NULL) are never selected: millions pile up and
+    re-reading them cost minutes per run.
     """
     now = int(time.time())
     with metrics.span("select_unscored"):
         unscored = conn_out.execute(
             """
             select id, variable, value, valid_at
-            from forecasts
-            where valid_at < ? and scored_at is null
+            from forecasts indexed by idx_forecasts_unscored
+            where valid_at < ? and scored_at is null and value is not null
             """,
             (now,),
         ).fetchall()
 
-    scorable = [r for r in unscored if r["value"] is not None]
-    skipped = len(unscored) - len(scorable)
+    scorable = unscored
+    skipped = 0
 
     sorted_ts: list = []
     obs_by_ts: dict = {}

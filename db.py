@@ -443,8 +443,12 @@ def tempest_obs_since(conn: sqlite3.Connection, since: int) -> list:
 
 def model_signed_error_history(conn: sqlite3.Connection, model_id: int, member_id: int,
                                 variable: str, lead_hours: int, since: int) -> list:
-    """Every scored (value, observed, error) row for one (model_id, member_id,
+    """Every scored (error, issued_at) row for one (model_id, member_id,
     variable, lead_hours) cell, since a cutoff.
+
+    Selects only columns idx_forecasts_history_cover holds (and repeats its
+    `mae is not null` predicate, always true with error) so the read never
+    touches the table; fetching observed/value cost ~15 s per call cold.
 
     Unlike model_error_history (unsigned mae, every cell at once), this keeps
     error's sign and scopes to a single cell -- what a bias-correction model
@@ -453,10 +457,11 @@ def model_signed_error_history(conn: sqlite3.Connection, model_id: int, member_i
     """
     return conn.execute(
         """
-        select value, observed, error, issued_at
+        select error, issued_at
         from forecasts
         where model_id = ? and member_id = ? and variable = ? and lead_hours = ?
-          and issued_at >= ? and error is not null and scored_at is not null
+          and issued_at >= ? and error is not null and mae is not null
+          and scored_at is not null
         """,
         (model_id, member_id, variable, lead_hours, since),
     ).fetchall()
@@ -712,6 +717,29 @@ def score_summary_last_n_runs_multi(conn: sqlite3.Connection, ns: list[int]) -> 
 
 
 def accuracy_windows(conn: sqlite3.Connection, since_epochs: list[int]) -> dict[int, list]:
+    """accuracy_since for multiple since-epoch values, read from score_rollup_day.
+
+    Returns {since_epoch: rows} where rows has the same shape as accuracy_since.
+    The rollup is per utc issued day, so a window starts at the first day boundary
+    on or after its cutoff (epoch 0 is all time).
+    """
+    result: dict[int, list] = {}
+    for epoch in since_epochs:
+        result[epoch] = conn.execute(
+            """
+            select r.model_id, m.name as model, m.type, r.variable, r.lead_hours,
+                   sum(r.sum_mae) / sum(r.n_mae) as avg_mae
+            from score_rollup_day r join models m on m.id = r.model_id
+            where r.day >= ?
+            group by r.model_id, m.name, m.type, r.variable, r.lead_hours
+            having sum(r.n_mae) > 0
+            """,
+            (-(-epoch // 86400),),
+        ).fetchall()
+    return result
+
+
+def _accuracy_windows_scan(conn: sqlite3.Connection, since_epochs: list[int]) -> dict[int, list]:
     """accuracy_since for multiple since-epoch values in a single query.
 
     Returns {since_epoch: rows} where rows has the same shape as accuracy_since.
@@ -778,6 +806,19 @@ def accuracy_run_count_last_n(conn: sqlite3.Connection, n: int) -> int:
 
 
 def accuracy_run_count_multi(conn: sqlite3.Connection, since_epochs: list[int]) -> dict[int, int]:
+    """accuracy_run_count for multiple since-epoch values, read from scored_runs.
+
+    Returns {since_epoch: count of distinct runs with a scored row}.
+    """
+    return {
+        epoch: conn.execute(
+            "select count(*) as n from scored_runs where n > 0 and issued_at >= ?", (epoch,)
+        ).fetchone()["n"]
+        for epoch in since_epochs
+    }
+
+
+def _accuracy_run_count_multi_scan(conn: sqlite3.Connection, since_epochs: list[int]) -> dict[int, int]:
     """accuracy_run_count for multiple since-epoch values in a single query.
 
     Returns {since_epoch: count}.
@@ -925,6 +966,23 @@ def bias_timeseries(conn: sqlite3.Connection, since: int | None = None) -> list:
 
 
 def diurnal_errors(conn: sqlite3.Connection) -> list:
+    """Average bias and MAE by hour of valid_at (local time), model, and variable, member_id=0 only.
+
+    Read from score_rollup_hour.
+    """
+    return conn.execute(
+        """
+        select r.hour, r.model_id, m.name as model, m.type, 0 as member_id, r.variable,
+               r.n, r.sum_err / nullif(r.n_err, 0) as avg_bias,
+               r.sum_mae / nullif(r.n_mae, 0) as avg_mae
+        from score_rollup_hour r join models m on m.id = r.model_id
+        where r.n > 0
+        order by r.model_id, r.variable, r.hour
+        """
+    ).fetchall()
+
+
+def _diurnal_errors_scan(conn: sqlite3.Connection) -> list:
     """Average bias and MAE by hour of valid_at (local time), model, and variable, member_id=0 only."""
     return conn.execute(
         """
@@ -1475,13 +1533,10 @@ def recent_misses(
     """
     climo_rows = conn.execute(
         """
-        select variable, lead_hours, avg(mae) as climo_mae
-        from forecasts
-        where model = 'climatological_mean'
-          and scored_at is not null
-          and member_id = 0
-          and variable in ('temperature', 'dewpoint', 'pressure')
-        group by variable, lead_hours
+        select r.variable, r.lead_hours, r.sum_mae / r.n_mae as climo_mae
+        from score_rollup r join models m on m.id = r.model_id
+        where m.name = 'climatological_mean' and r.member_id = 0 and r.n_mae > 0
+          and r.variable in ('temperature', 'dewpoint', 'pressure')
         """
     ).fetchall()
     climo_lookup: dict[tuple[str, int], float] = {

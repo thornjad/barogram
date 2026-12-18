@@ -65,14 +65,15 @@ def test_negative_error():
     assert abs(row["mae"] - 1.5) < 1e-9
 
 
-def test_forecast_value_none_is_skipped():
+def test_forecast_value_none_is_never_selected_and_stays_unscored():
     conn_in = make_input_db()
     conn_out = make_output_db()
     _insert_forecast(conn_out, "temperature", None, _PAST)
 
     result = score.run(conn_in, conn_out)
 
-    assert result == {"scored": 0, "skipped": 1}
+    assert result == {"scored": 0, "skipped": 0}
+    assert conn_out.execute("select scored_at from forecasts").fetchone()["scored_at"] is None
 
 
 def test_no_obs_within_window_is_skipped():

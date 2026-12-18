@@ -1,15 +1,16 @@
-import sqlite3
-
 import dashboard
+from tests.conftest import make_output_db
 
 NOW = 1_700_000_000
 
 
 def _conn(rows):
-    conn = sqlite3.connect(":memory:")
-    conn.row_factory = sqlite3.Row
-    conn.execute("create table forecasts (model_id integer, model text, issued_at integer)")
-    conn.executemany("insert into forecasts values (?, ?, ?)", rows)
+    conn = make_output_db()
+    conn.executemany(
+        "insert into forecasts (model_id, model, member_id, issued_at, valid_at, lead_hours, variable)"
+        " values (?, ?, 0, ?, ?, 1, 'temperature')",
+        [(m, n, t, t + 3600) for m, n, t in rows],
+    )
     return conn
 
 

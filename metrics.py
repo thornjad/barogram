@@ -23,7 +23,7 @@ from pathlib import Path
 RETENTION_DAYS = 30
 SLOW_QUERY_SECS = 1.0
 
-_state = {"step": None, "counts": {}, "t0": None}
+_state = {"step": None, "counts": {}, "t0": None, "tally": {}}
 
 
 def log_dir() -> Path:
@@ -113,11 +113,27 @@ def _timed(fn, name, threshold):
             return result
         finally:
             secs = time.perf_counter() - t0
+            _tally(name, secs)
             if secs >= threshold:
                 emit("query", step=_state["step"], fn=name, secs=round(secs, 3),
                      rows=_row_count(result), args=_scalar_args(args[1:], kwargs))
 
     return wrapper
+
+
+def _tally(name: str, secs: float) -> None:
+    try:
+        t = _state["tally"].setdefault(name, [0, 0.0])
+        t[0] += 1
+        t[1] += secs
+    except Exception:
+        pass
+
+
+def db_tally(top: int = 12) -> list:
+    """Every instrumented call's total time by function, so many sub-threshold calls still show."""
+    rows = sorted(_state["tally"].items(), key=lambda kv: -kv[1][1])[:top]
+    return [{"fn": n, "calls": c, "secs": round(t, 2)} for n, (c, t) in rows]
 
 
 def _row_count(result) -> int | None:
@@ -200,7 +216,7 @@ def session(command: str, db_paths=()):
 
 @_safe
 def _begin(command: str) -> dict:
-    _state.update(step=command, counts={}, t0=time.perf_counter())
+    _state.update(step=command, counts={}, t0=time.perf_counter(), tally={})
     emit("py_start", step=command, pid=os.getpid(), loadavg=[round(x, 2) for x in os.getloadavg()],
          machine=machine_snapshot())
     return {"rc": 0, "command": command}
@@ -216,7 +232,7 @@ def _finish(status: dict, db_paths) -> None:
         if wal is not None:
             sizes[Path(p).name + "-wal"] = wal
     emit("py_end", step=status["command"], rc=status["rc"], wall=round(wall, 3),
-         rusage=_rusage(), counts=_state["counts"], sizes=sizes, machine=machine_snapshot())
+         rusage=_rusage(), counts=_state["counts"], db_tally=db_tally(), sizes=sizes, machine=machine_snapshot())
 
 
 class _TimestampedStream:

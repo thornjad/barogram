@@ -280,6 +280,10 @@ def render_detail(run: dict) -> str:
         machine = _machine_line(ps.get("machine"), pe.get("machine"), pe.get("rusage"))
         if machine:
             out.append("           " + machine)
+        tally = pe.get("db_tally")
+        if tally:
+            out.append("           db calls: " + ", ".join(
+                f"{t['fn']} {t['calls']}x {t['secs']}s" for t in tally[:6]))
     if run["spans"]:
         out += ["", "spans"]
         out += [f"  {s['step']}/{s['name']}: {_dur(s['secs'])}" for s in run["spans"]]

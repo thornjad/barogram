@@ -8,6 +8,7 @@ from pathlib import Path
 
 import db
 import fmt
+import metrics
 import models.pressure_tendency as pressure_tendency
 
 VARIABLES = ["temperature", "dewpoint", "pressure"]
@@ -2882,9 +2883,13 @@ def _stale_models(conn: sqlite3.Connection, last_forecast: int) -> list[str]:
     Retired models (db.RETIRED_MODEL_IDS) keep history but emit nothing, so
     they are skipped.
     """
+    # one index seek per model on member 0 (every model writes it each run); grouping the
+    # forecasts table by name scanned all ~32M rows and took 12 minutes cold
     rows = conn.execute(
-        "select model_id, model, max(issued_at) as last_run "
-        "from forecasts group by model_id, model"
+        "select m.id as model_id, m.name as model, "
+        "(select max(issued_at) from forecasts f "
+        " where f.model_id = m.id and f.member_id = 0) as last_run "
+        "from models m"
     ).fetchall()
     return [
         r["model"] for r in rows
@@ -2919,7 +2924,8 @@ def generate(
     nws_filled, nws_fallback_ts = _fill_nws_gaps(nws, nws_history)
 
     loc = db.tempest_station_location(conn_in)
-    nws_forecast = _fetch_nws_forecast(*loc) if loc else {}
+    with metrics.span("nws_fetch"):
+        nws_forecast = _fetch_nws_forecast(*loc) if loc else {}
 
     now = int(time.time())
     today = date.today()
@@ -3038,7 +3044,8 @@ def generate(
             f'</div>'
         )
 
-    zambretti = pressure_tendency.zambretti_text(conn_in, elevation_m, now)
+    with metrics.span("zambretti"):
+        zambretti = pressure_tendency.zambretti_text(conn_in, elevation_m, now)
     zambretti_panel = _zambretti_panel_html(zambretti)
     tempest_card = _conditions_card("Tempest", tempest, elevation_m)
     day_start = int(datetime.now(fmt.CENTRAL).replace(
@@ -3210,6 +3217,7 @@ function plotBg() {{
 </html>
 """
 
-    output_path.write_text(_inline_plotly(html), encoding="utf-8")
-    # fragment keeps the cdn tag: the host site embeds it and shouldn't carry 4.5MB inline
-    _write_fragment(html, output_path.parent)
+    with metrics.span("write_html"):
+        output_path.write_text(_inline_plotly(html), encoding="utf-8")
+        # fragment keeps the cdn tag: the host site embeds it and shouldn't carry 4.5MB inline
+        _write_fragment(html, output_path.parent)
