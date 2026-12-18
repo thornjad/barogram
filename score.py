@@ -128,6 +128,8 @@ def run(conn_in: sqlite3.Connection, conn_out: sqlite3.Connection) -> dict:
 
     if scored_rows:
         with metrics.span("update_scored"):
+            # id order is insertion order: walks table pages and issued_at-keyed indexes sequentially
+            scored_rows.sort(key=lambda r: r["id"])
             db.update_scored_forecasts(conn_out, scored_rows)
 
     return {"scored": len(scored_rows), "skipped": skipped}
