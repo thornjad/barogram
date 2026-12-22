@@ -338,11 +338,12 @@ def huber_delta_per_variable(conn: sqlite3.Connection, percentile: float = 80.0,
     rows = conn.execute(
         f"""
         select f.variable, abs(f.error) as abs_error
-        from forecasts f
+        from forecasts f indexed by idx_forecasts_history_cover
         join models m on m.id = f.model_id
         where m.type = 'base'
           and f.member_id > 0
           and f.scored_at is not null
+          and f.mae is not null
           and f.error is not null
           {since_clause}
         """,
@@ -362,7 +363,9 @@ def huber_delta_per_variable(conn: sqlite3.Connection, percentile: float = 80.0,
 def raw_errors_by_sector(conn: sqlite3.Connection, since: int | None = None) -> list:
     """Raw signed errors per (model_id, member_id, variable, lead_hours, sector).
 
-    Excludes external models. Includes member_id=0 rows; callers filter as needed.
+    Excludes external models. Includes member_id=0 rows; callers filter as needed. Rows come
+    back in index order, not sorted: the caller groups them. Read through the covering
+    idx_forecasts_history_cover (migration 081) instead of one table fetch per row.
     Sector is derived from valid_at local hour:
     0=night(00-05), 1=morning(06-11), 2=afternoon(12-17), 3=evening(18-23).
     Used by cmd_tune for Huber loss aggregation.
@@ -381,13 +384,13 @@ def raw_errors_by_sector(conn: sqlite3.Connection, since: int | None = None) -> 
                 else 3
             end as sector,
             f.error
-        from forecasts f
+        from forecasts f indexed by idx_forecasts_history_cover
         join models m on m.id = f.model_id
         where m.type != 'external'
           and f.scored_at is not null
+          and f.mae is not null
           and f.error is not null
           {since_clause}
-        order by f.model_id, f.member_id, f.variable, f.lead_hours, sector
         """,
         (since,) if since is not None else (),
     ).fetchall()
@@ -1187,9 +1190,9 @@ def member_zero_history(conn: sqlite3.Connection, model_id: int, variable: str, 
     return conn.execute(
         """
         select issued_at, valid_at, lead_hours, error, spread
-        from forecasts
+        from forecasts indexed by idx_forecasts_history_cover
         where model_id = ? and member_id = 0 and variable = ? and valid_at >= ?
-          and error is not null and scored_at is not null
+          and error is not null and mae is not null and scored_at is not null
         """,
         (model_id, variable, since),
     ).fetchall()

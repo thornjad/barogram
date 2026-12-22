@@ -78,9 +78,10 @@ def _load_errors(conn_out, model_name: str) -> list:
     return conn_out.execute(
         """
         select issued_at, valid_at, lead_hours, variable, error
-        from forecasts
-        where model = ? and scored_at is not null and member_id = 0
-          and error is not null
+        from forecasts indexed by idx_forecasts_history_cover
+        where model_id = (select id from models where name = ?)
+          and scored_at is not null and member_id = 0
+          and error is not null and mae is not null
         """,
         (model_name,),
     ).fetchall()
@@ -158,7 +159,7 @@ def _load_group_mae(conn_out) -> tuple[dict, dict]:
                  as integer) / 6 as hour_bucket,
             avg(mae) as avg_mae,
             count(*) as n
-        from forecasts
+        from forecasts indexed by idx_forecasts_history_cover
         where model_id = ? and member_id between 1 and 10
           and scored_at is not null and mae is not null
         group by
